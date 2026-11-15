@@ -366,7 +366,7 @@ static u8 mt7603_next_cmd_seq(u8 *seq)
     return *seq;
 }
 
-static int mt7603_download_firmware(struct usb_device *udev, const struct firmware *fw)
+static noinline_for_stack int mt7603_download_firmware(struct usb_device *udev, const struct firmware *fw)
 {
     u32 val, dl_len;
     u8 *cmd;
@@ -383,48 +383,52 @@ static int mt7603_download_firmware(struct usb_device *udev, const struct firmwa
         return ret;
     }
 
+    /* The shared command frame buffer (max scatter payload + header). It is
+     * a page in size, too big for the kernel stack. */
+    cmd = kmalloc(MT7603_FW_SCATTER_MAX_PAYLOAD + 32, GFP_KERNEL);
+    if (!cmd)
+        return -ENOMEM;
+
     /* 1. If RAM firmware already running, issue CmdRestartDLReq to jump back to ROM */
     ret = mt7603_usb_read_reg(udev, MT7603_TOP_MISC2, &val);
-    if (ret < 0)
+    if (ret < 0) {
+        kfree(cmd);
         return ret;
+    }
 
     if ((val & 0x02) == 0x02) {
-        u8 restart_cmd[MT7603_FW_SCATTER_MAX_PAYLOAD + 32];
         size_t restart_len = 0;
 
         dev_info(&udev->dev, "MT7603U: firmware already running (TOP_MISC2=0x%x), issuing CmdRestartDLReq\n", val);
         ret = mt7603_rust_build_restart_dl_req(mt7603_next_cmd_seq(&cmd_seq),
-                                               restart_cmd,
-                                               sizeof(restart_cmd),
+                                               cmd,
+                                               MT7603_FW_SCATTER_MAX_PAYLOAD + 32,
                                                &restart_len);
         if (ret == 0) {
-            mt7603_restart_dl_rsp(udev, restart_cmd, restart_len);
+            mt7603_restart_dl_rsp(udev, cmd, restart_len);
         }
     }
 
     /* 2. Switch to bypass mode + force QID 8 for firmware download */
     ret = mt7603_usb_read_reg(udev, MT7603_SCH_REG4, &val);
-    if (ret < 0)
+    if (ret < 0) {
+        kfree(cmd);
         return ret;
+    }
 
     val &= ~MT7603_SCH_REG4_BYPASS_MODE_MASK;
     val |= MT7603_SCH_REG4_BYPASS_MODE_MASK; /* bypass(1) */
     val &= ~MT7603_SCH_REG4_FORCE_QID_MASK;
     val |= MT7603_SCH_REG4_FORCE_QID_USB;
     ret = mt7603_usb_write_reg(udev, MT7603_SCH_REG4, val);
-    if (ret < 0)
+    if (ret < 0) {
+        kfree(cmd);
         return ret;
+    }
     {
         u32 rdbk4 = 0;
         mt7603_usb_read_reg(udev, MT7603_SCH_REG4, &rdbk4);
         dev_info(&udev->dev, "MT7603U: SCH_REG4 bypass set (val=0x%08x, readback=0x%08x)\n", val, rdbk4);
-    }
-
-    /* Allocate the shared command frame buffer (max scatter payload + header). */
-    cmd = kmalloc(MT7603_FW_SCATTER_MAX_PAYLOAD + 32, GFP_KERNEL);
-    if (!cmd) {
-        ret = -ENOMEM;
-        goto restore;
     }
 
     /* 3. Wait for ROM code ready: vendor checks (SW_SYN0 & 0x01) == 0x01 */
@@ -524,7 +528,6 @@ static int mt7603_download_firmware(struct usb_device *udev, const struct firmwa
 
 free_cmd:
     kfree(cmd);
-restore:
     /* 8. Switch back to normal mode + pulse PSE reset bit */
     if (mt7603_usb_read_reg(udev, MT7603_SCH_REG4, &val) == 0) {
         val &= ~MT7603_SCH_REG4_BYPASS_MODE_MASK;
@@ -544,7 +547,8 @@ static int mt7603u_probe(struct usb_interface *intf, const struct usb_device_id 
     struct usb_device *udev = interface_to_usbdev(intf);
     struct ieee80211_hw *hw = NULL;
     const struct firmware *fw = NULL;
-    struct reg_write_op ops[128];
+    struct reg_write_op *ops;
+    const size_t max_ops = 128;
     size_t count = 0;
     int ret;
 
@@ -576,14 +580,19 @@ static int mt7603u_probe(struct usb_interface *intf, const struct usb_device_id 
     }
 
     // Step 3: Call Rust to get MAC init sequence
-    ret = mt7603_rust_get_mac_init_sequence(ops, ARRAY_SIZE(ops), &count);
+    ops = kcalloc(max_ops, sizeof(*ops), GFP_KERNEL);
+    if (!ops)
+        return -ENOMEM;
+    ret = mt7603_rust_get_mac_init_sequence(ops, max_ops, &count);
     if (ret < 0) {
         dev_err(&intf->dev, "Failed to get MAC init sequence from Rust logic: %d\n", ret);
+        kfree(ops);
         return ret;
     }
 
     // Step 4: Execute register operations on USB hardware
     ret = mt7603_execute_reg_ops(udev, ops, count);
+    kfree(ops);
     if (ret < 0) {
         dev_warn(&intf->dev, "Hardware reg init notice (%d), proceeding with mac80211 registration...\n", ret);
     } else {
